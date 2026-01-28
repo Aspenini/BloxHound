@@ -6,3 +6,7 @@ description = "BloxHound — find latest Roblox client and launch (Steam-friendl
 
 [dependencies]
 chrono = "0.4"
+opener = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["winver", "errhandlingapi", "std"] }
