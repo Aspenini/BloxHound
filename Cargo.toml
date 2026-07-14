@@ -1,8 +1,8 @@
 [package]
 name = "bloxhound"
-version = "0.1.0"
-edition = "2021"
-description = "BloxHound — find latest Roblox client and launch (Steam-friendly)"
+version = "0.2.0"
+edition = "2024"
+description = "Finds the latest Roblox client and launches it"
 
 [dependencies]
 chrono = "0.4"
