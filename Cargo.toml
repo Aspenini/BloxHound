@@ -9,4 +9,4 @@ chrono = "0.4"
 opener = "0.7"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["winver", "errhandlingapi", "std"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

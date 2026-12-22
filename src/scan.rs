@@ -1,83 +1,113 @@
 //! Discover and rank Roblox `version-*` folders.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::io;
+use std::path::Path;
 
-use crate::constants::{BETA_EXE, LAUNCHER_EXE};
 use crate::folder::VersionFolder;
 
-/// Collect `version-*` subdirs of `versions_dir` that contain Beta and/or Launcher.
-pub fn find_candidates(versions_dir: &Path) -> Result<Vec<VersionFolder>, String> {
-    let mut candidates: Vec<VersionFolder> = Vec::new();
-    for e in fs::read_dir(versions_dir).map_err(|e| format!("Cannot read dir: {}", e))? {
-        let e = match e {
-            Ok(x) => x,
-            _ => continue,
-        };
-        let path = e.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if !name.starts_with("version-") {
-            continue;
-        }
-        let beta = path.join(BETA_EXE);
-        let launcher = path.join(LAUNCHER_EXE);
-        let has_beta = beta.is_file();
-        let has_launcher = launcher.is_file();
-        if !has_beta && !has_launcher {
-            continue;
-        }
-        let dir_modified = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        candidates.push(VersionFolder {
-            path,
-            beta: has_beta.then_some(beta),
-            launcher: has_launcher.then_some(launcher),
-            dir_modified,
-        });
-    }
+/// Collect `version-*` subdirs of `versions_dir` that contain Beta and/or Launcher, best first.
+pub fn find_candidates(versions_dir: &Path) -> io::Result<Vec<VersionFolder>> {
+    let mut candidates: Vec<VersionFolder> = fs::read_dir(versions_dir)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("version-"))
+        .filter_map(|e| VersionFolder::load(e.path()))
+        .collect();
+    sort_candidates(&mut candidates);
     Ok(candidates)
 }
 
-/// Sort newest-first: PE version, then exe mtime, then dir mtime.
-pub fn sort_candidates(candidates: &mut [VersionFolder]) {
-    candidates.sort_by(|a, b| {
-        let va = a.version_for_sort();
-        let vb = b.version_for_sort();
-        match (va, vb) {
-            (Some(via), Some(vib)) => {
-                (vib.0, vib.1, vib.2, vib.3).cmp(&(via.0, via.1, via.2, via.3))
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        }
-        .then_with(|| {
-            a.exe_modified_for_sort()
-                .partial_cmp(&b.exe_modified_for_sort())
-                .unwrap_or(Ordering::Equal)
-                .reverse()
-        })
-        .then_with(|| {
-            a.dir_modified
-                .partial_cmp(&b.dir_modified)
-                .unwrap_or(Ordering::Equal)
-                .reverse()
-        })
-    });
+/// Sort best-first: has Beta, then PE version, then exe mtime, then dir mtime.
+fn sort_candidates(candidates: &mut [VersionFolder]) {
+    candidates.sort_by_cached_key(|c| Reverse(c.rank()));
 }
 
-/// Full path to `%LOCALAPPDATA%\Roblox\Versions`.
-pub fn versions_dir(local_app_data: &str) -> PathBuf {
-    [local_app_data, crate::constants::ROBLOX_VERSIONS]
-        .iter()
-        .collect()
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::constants::{BETA_EXE, LAUNCHER_EXE};
+    use crate::folder::ClientExe;
+    use crate::pe_version::FileVersion;
+
+    fn exe(version: Option<[u32; 4]>, modified: u64) -> Option<ClientExe> {
+        Some(ClientExe {
+            path: "client.exe".into(),
+            version: version.map(FileVersion),
+            modified: at(modified),
+        })
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn folder(name: &str, beta: Option<ClientExe>, launcher: Option<ClientExe>) -> VersionFolder {
+        VersionFolder {
+            path: name.into(),
+            beta,
+            launcher,
+            dir_modified: at(0),
+        }
+    }
+
+    fn sorted_names(mut folders: Vec<VersionFolder>) -> Vec<String> {
+        sort_candidates(&mut folders);
+        folders.iter().map(VersionFolder::name).collect()
+    }
+
+    #[test]
+    fn newest_version_wins_over_newer_timestamp() {
+        let names = sorted_names(vec![
+            folder("unknown", exe(None, 99), None),
+            folder("old", exe(Some([0, 750, 0, 9]), 50), None),
+            folder("new", exe(Some([0, 751, 0, 1]), 1), None),
+        ]);
+        assert_eq!(names, ["new", "old", "unknown"]);
+    }
+
+    #[test]
+    fn timestamps_break_version_ties() {
+        let mut dir_newer = folder("dir-newer", exe(None, 1), None);
+        dir_newer.dir_modified = at(5);
+        let names = sorted_names(vec![
+            folder("oldest", exe(None, 1), None),
+            dir_newer,
+            folder("exe-newer", exe(None, 2), None),
+        ]);
+        assert_eq!(names, ["exe-newer", "dir-newer", "oldest"]);
+    }
+
+    #[test]
+    fn launcher_only_folder_never_outranks_a_client() {
+        let names = sorted_names(vec![
+            folder("launcher", None, exe(Some([1, 6, 3, 172]), 99)),
+            folder("client", exe(Some([0, 751, 0, 1]), 1), None),
+        ]);
+        assert_eq!(names, ["client", "launcher"]);
+    }
+
+    #[test]
+    fn finds_only_version_folders_with_a_client() {
+        let root = std::env::temp_dir().join(format!("bloxhound-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (dir, file) in [
+            ("version-beta", BETA_EXE),
+            ("version-launcher", LAUNCHER_EXE),
+            ("version-studio", "RobloxStudioBeta.exe"),
+            ("other", BETA_EXE),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(file), "").unwrap();
+        }
+        fs::write(root.join("version-file"), "").unwrap();
+
+        let found = find_candidates(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        let names: Vec<String> = found.iter().map(VersionFolder::name).collect();
+        assert_eq!(names, ["version-beta", "version-launcher"]);
+    }
 }
